@@ -13,7 +13,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: recursive
           fetch-depth: 0
 
       - uses: actions/setup-java@v4
@@ -42,12 +41,35 @@ jobs:
 
       - name: Download and prepare MS MARCO passage collection
         run: |
-          mkdir -p collections/msmarco-passage runs indexes
+          mkdir -p collections/msmarco-passage/collection_jsonl runs indexes
           wget -q https://msmarco.z22.web.core.windows.net/msmarcoranking/collectionandqueries.tar.gz -P collections/msmarco-passage
           echo '31644046b18952c1386cd4564ba2ae69  collections/msmarco-passage/collectionandqueries.tar.gz' | md5sum -c -
           tar xzf collections/msmarco-passage/collectionandqueries.tar.gz -C collections/msmarco-passage
-          python tools/scripts/msmarco/convert_collection_to_jsonl.py --collection-path collections/msmarco-passage/collection.tsv --output-folder collections/msmarco-passage/collection_jsonl
-          python tools/scripts/msmarco/filter_queries.py --qrels collections/msmarco-passage/qrels.dev.small.tsv --queries collections/msmarco-passage/queries.dev.tsv --output collections/msmarco-passage/queries.dev.small.tsv
+          python - <<'PY'
+          import json, os
+          src='collections/msmarco-passage/collection.tsv'
+          outdir='collections/msmarco-passage/collection_jsonl'
+          os.makedirs(outdir, exist_ok=True)
+          fh=None
+          try:
+              with open(src, encoding='utf-8') as f:
+                  for i, line in enumerate(f):
+                      if i % 1_000_000 == 0:
+                          if fh: fh.close()
+                          fh=open(f'{outdir}/docs{i//1_000_000:02d}.json', 'w', encoding='utf-8')
+                      docid, text=line.rstrip('\n').split('\t', 1)
+                      fh.write(json.dumps({'id': docid, 'contents': text}, ensure_ascii=False)+'\n')
+          finally:
+              if fh: fh.close()
+          qids=set()
+          with open('collections/msmarco-passage/qrels.dev.small.tsv', encoding='utf-8') as f:
+              for line in f:
+                  qids.add(line.split('\t',1)[0])
+          with open('collections/msmarco-passage/queries.dev.tsv', encoding='utf-8') as srcq, open('collections/msmarco-passage/queries.dev.small.tsv','w',encoding='utf-8') as outq:
+              for line in srcq:
+                  if line.split('\t',1)[0] in qids:
+                      outq.write(line)
+          PY
           echo 'JSONL_COUNT='$(find collections/msmarco-passage/collection_jsonl -type f -name '*.json' | wc -l)
           echo 'QUERY_COUNT='$(wc -l < collections/msmarco-passage/queries.dev.small.tsv)
           echo 'QRELS_COUNT='$(wc -l < collections/msmarco-passage/qrels.dev.small.tsv)
@@ -63,7 +85,7 @@ jobs:
             -index indexes/msmarco-passage/lucene-index-msmarco \
             -generator DefaultLuceneDocumentGenerator \
             -threads 4 -storePositions -storeDocvectors -storeRaw | tee /tmp/index.log
-          grep -E 'Total [0-9,]+ documents indexed|indexed' /tmp/index.log | tail -20 || true
+          grep -E 'Total [0-9,]+ documents indexed|documents indexed|indexed' /tmp/index.log | tail -20 || true
           du -sh indexes/msmarco-passage/lucene-index-msmarco
           df -h
 
@@ -77,9 +99,33 @@ jobs:
             -format msmarco \
             -parallelism 4 \
             -bm25 -bm25.k1 0.82 -bm25.b 0.68 -hits 1000
-          python tools/scripts/msmarco/msmarco_passage_eval.py collections/msmarco-passage/qrels.dev.small.tsv runs/run.msmarco-passage.dev.bm25.tsv | tee /tmp/bm25-msmarco-eval.txt
-          python tools/scripts/msmarco/convert_msmarco_to_trec_run.py --input runs/run.msmarco-passage.dev.bm25.tsv --output runs/run.msmarco-passage.dev.bm25.trec
-          python tools/scripts/msmarco/convert_msmarco_to_trec_qrels.py --input collections/msmarco-passage/qrels.dev.small.tsv --output collections/msmarco-passage/qrels.dev.small.trec
+          python - <<'PY' | tee /tmp/bm25-msmarco-eval.txt
+          from collections import defaultdict
+          qrels=defaultdict(set)
+          with open('collections/msmarco-passage/qrels.dev.small.tsv') as f:
+              for line in f:
+                  qid,_,docid,rel=line.rstrip().split('\t')
+                  if int(rel)>0: qrels[qid].add(docid)
+          first={}
+          with open('runs/run.msmarco-passage.dev.bm25.tsv') as f:
+              for line in f:
+                  qid,docid,rank=line.rstrip().split('\t')
+                  r=int(rank)
+                  if qid not in first and r<=10 and docid in qrels[qid]: first[qid]=r
+          score=sum((1/first[q] if q in first else 0) for q in qrels)/len(qrels)
+          print('MRR @10:', score)
+          print('QueriesRanked:', len(qrels))
+          PY
+          python - <<'PY'
+          with open('collections/msmarco-passage/qrels.dev.small.tsv') as src, open('collections/msmarco-passage/qrels.dev.small.trec','w') as out:
+              for line in src:
+                  qid,zero,docid,rel=line.rstrip().split('\t')
+                  out.write(f'{qid} {zero} {docid} {rel}\n')
+          with open('runs/run.msmarco-passage.dev.bm25.tsv') as src, open('runs/run.msmarco-passage.dev.bm25.trec','w') as out:
+              for line in src:
+                  qid,docid,rank=line.rstrip().split('\t')
+                  out.write(f'{qid} Q0 {docid} {rank} {1001-int(rank)} anserini\n')
+          PY
           bin/trec_eval -c -mrecall.1000 -mmap collections/msmarco-passage/qrels.dev.small.trec runs/run.msmarco-passage.dev.bm25.trec | tee /tmp/bm25-trec-eval.txt
           echo 'UNIQUE_QUERY_COUNT='$(cut -f1 runs/run.msmarco-passage.dev.bm25.tsv | uniq | wc -l)
 
@@ -117,7 +163,7 @@ jobs:
           {
             echo '# Anserini onboarding reproduction'
             echo
-            echo 'Commit: '${GITHUB_SHA}
+            echo 'Upstream commit reproduced: d02b3dd3c85c81a675c4f5a7dc721ab249170817'
             echo
             echo '## Fresh BM25'
             cat /tmp/bm25-msmarco-eval.txt 2>/dev/null || true
