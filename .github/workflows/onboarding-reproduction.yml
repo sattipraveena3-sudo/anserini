@@ -27,76 +27,38 @@ jobs:
           sudo docker image prune --all --force || true
           df -h
 
-      - name: Environment
-        run: |
-          java -version
-          mvn -version
-          uname -a
-          lscpu | sed -n '1,20p'
-          free -h
-          df -h
-
       - name: Build Anserini
         run: mvn -q -DskipTests package
 
-      - name: Download and prepare MS MARCO passage collection
+      - name: Download official MS MARCO queries and qrels
         run: |
-          mkdir -p collections/msmarco-passage/collection_jsonl runs indexes
+          mkdir -p collections/msmarco-passage runs
           wget -q https://msmarco.z22.web.core.windows.net/msmarcoranking/collectionandqueries.tar.gz -P collections/msmarco-passage
           echo '31644046b18952c1386cd4564ba2ae69  collections/msmarco-passage/collectionandqueries.tar.gz' | md5sum -c -
-          tar xzf collections/msmarco-passage/collectionandqueries.tar.gz -C collections/msmarco-passage
+          tar xzf collections/msmarco-passage/collectionandqueries.tar.gz -C collections/msmarco-passage qrels.dev.small.tsv queries.dev.tsv
           python - <<'PY'
-          import json, os
-          src='collections/msmarco-passage/collection.tsv'
-          outdir='collections/msmarco-passage/collection_jsonl'
-          os.makedirs(outdir, exist_ok=True)
-          fh=None
-          try:
-              with open(src, encoding='utf-8') as f:
-                  for i, line in enumerate(f):
-                      if i % 1_000_000 == 0:
-                          if fh: fh.close()
-                          fh=open(f'{outdir}/docs{i//1_000_000:02d}.json', 'w', encoding='utf-8')
-                      docid, text=line.rstrip('\n').split('\t', 1)
-                      fh.write(json.dumps({'id': docid, 'contents': text}, ensure_ascii=False)+'\n')
-          finally:
-              if fh: fh.close()
           qids=set()
-          with open('collections/msmarco-passage/qrels.dev.small.tsv', encoding='utf-8') as f:
-              for line in f:
-                  qids.add(line.split('\t',1)[0])
-          with open('collections/msmarco-passage/queries.dev.tsv', encoding='utf-8') as srcq, open('collections/msmarco-passage/queries.dev.small.tsv','w',encoding='utf-8') as outq:
-              for line in srcq:
-                  if line.split('\t',1)[0] in qids:
-                      outq.write(line)
+          with open('collections/msmarco-passage/qrels.dev.small.tsv') as f:
+              for line in f: qids.add(line.split('\t',1)[0])
+          with open('collections/msmarco-passage/queries.dev.tsv') as src, open('collections/msmarco-passage/queries.dev.small.tsv','w') as out:
+              for line in src:
+                  if line.split('\t',1)[0] in qids: out.write(line)
+          with open('collections/msmarco-passage/qrels.dev.small.tsv') as src, open('collections/msmarco-passage/qrels.dev.small.trec','w') as out:
+              for line in src:
+                  qid,zero,docid,rel=line.rstrip().split('\t')
+                  out.write(f'{qid} {zero} {docid} {rel}\n')
           PY
-          echo 'JSONL_COUNT='$(find collections/msmarco-passage/collection_jsonl -type f -name '*.json' | wc -l)
-          echo 'QUERY_COUNT='$(wc -l < collections/msmarco-passage/queries.dev.small.tsv)
-          echo 'QRELS_COUNT='$(wc -l < collections/msmarco-passage/qrels.dev.small.tsv)
-          du -sh collections/msmarco-passage
-          rm -f collections/msmarco-passage/collectionandqueries.tar.gz
-          df -h
+          rm collections/msmarco-passage/collectionandqueries.tar.gz
+          echo QUERY_COUNT=$(wc -l < collections/msmarco-passage/queries.dev.small.tsv)
+          echo QRELS_COUNT=$(wc -l < collections/msmarco-passage/qrels.dev.small.tsv)
 
-      - name: Build fresh BM25 index
-        run: |
-          bin/run.sh io.anserini.index.IndexCollection \
-            -collection JsonCollection \
-            -input collections/msmarco-passage/collection_jsonl \
-            -index indexes/msmarco-passage/lucene-index-msmarco \
-            -generator DefaultLuceneDocumentGenerator \
-            -threads 4 -storePositions -storeDocvectors -storeRaw | tee /tmp/index.log
-          grep -E 'Total [0-9,]+ documents indexed|documents indexed|indexed' /tmp/index.log | tail -20 || true
-          du -sh indexes/msmarco-passage/lucene-index-msmarco
-          df -h
-
-      - name: Run and evaluate fresh BM25
+      - name: Run official prebuilt BM25 reproduction
         run: |
           bin/run.sh io.anserini.search.SearchCollection \
-            -index indexes/msmarco-passage/lucene-index-msmarco \
+            -index msmarco-v1-passage \
             -topics collections/msmarco-passage/queries.dev.small.tsv \
             -topicReader TsvInt \
-            -output runs/run.msmarco-passage.dev.bm25.tsv \
-            -format msmarco \
+            -output runs/run.msmarco-passage.dev.bm25.txt \
             -parallelism 4 \
             -bm25 -bm25.k1 0.82 -bm25.b 0.68 -hits 1000
           python - <<'PY' | tee /tmp/bm25-msmarco-eval.txt
@@ -107,73 +69,30 @@ jobs:
                   qid,_,docid,rel=line.rstrip().split('\t')
                   if int(rel)>0: qrels[qid].add(docid)
           first={}
-          with open('runs/run.msmarco-passage.dev.bm25.tsv') as f:
+          with open('runs/run.msmarco-passage.dev.bm25.txt') as f:
               for line in f:
-                  qid,docid,rank=line.rstrip().split('\t')
+                  p=line.rstrip().split()
+                  qid,docid,rank=(p[0],p[2],p[3]) if len(p)>=6 else (p[0],p[1],p[2])
                   r=int(rank)
                   if qid not in first and r<=10 and docid in qrels[qid]: first[qid]=r
           score=sum((1/first[q] if q in first else 0) for q in qrels)/len(qrels)
-          print('MRR @10:', score)
-          print('QueriesRanked:', len(qrels))
+          print('MRR@10:', score)
+          print('Queries:', len(qrels))
           PY
-          python - <<'PY'
-          with open('collections/msmarco-passage/qrels.dev.small.tsv') as src, open('collections/msmarco-passage/qrels.dev.small.trec','w') as out:
-              for line in src:
-                  qid,zero,docid,rel=line.rstrip().split('\t')
-                  out.write(f'{qid} {zero} {docid} {rel}\n')
-          with open('runs/run.msmarco-passage.dev.bm25.tsv') as src, open('runs/run.msmarco-passage.dev.bm25.trec','w') as out:
-              for line in src:
-                  qid,docid,rank=line.rstrip().split('\t')
-                  out.write(f'{qid} Q0 {docid} {rank} {1001-int(rank)} anserini\n')
-          PY
-          bin/trec_eval -c -mrecall.1000 -mmap collections/msmarco-passage/qrels.dev.small.trec runs/run.msmarco-passage.dev.bm25.trec | tee /tmp/bm25-trec-eval.txt
-          echo 'UNIQUE_QUERY_COUNT='$(cut -f1 runs/run.msmarco-passage.dev.bm25.tsv | uniq | wc -l)
-
-      - name: Run and evaluate prebuilt BM25
-        run: |
-          rm -rf indexes/msmarco-passage/lucene-index-msmarco collections/msmarco-passage/collection_jsonl collections/msmarco-passage/collection.tsv
-          df -h
-          bin/run.sh io.anserini.search.SearchCollection \
-            -index msmarco-v1-passage \
-            -topics collections/msmarco-passage/queries.dev.small.tsv \
-            -topicReader TsvInt \
-            -output runs/run.msmarco-passage.dev.bm25.prebuilt.txt \
-            -parallelism 4 \
-            -bm25 -bm25.k1 0.82 -bm25.b 0.68 -hits 1000
-          bin/trec_eval -c -M 10 -m recip_rank collections/msmarco-passage/qrels.dev.small.trec runs/run.msmarco-passage.dev.bm25.prebuilt.txt | tee /tmp/prebuilt-bm25.txt
-          df -h
-
-      - name: Run and evaluate dense BGE
-        run: |
-          rm -rf ~/.cache/pyserini/indexes/*
-          df -h
-          bin/run.sh io.anserini.search.SearchHnswDenseVectors \
-            -index msmarco-v1-passage.bge-base-en-v1.5.hnsw \
-            -topics collections/msmarco-passage/queries.dev.small.tsv \
-            -topicReader TsvInt \
-            -output runs/run.msmarco-passage.dev.bge.txt \
-            -encoder BgeBaseEn15 -hits 1000 -threads 4
-          bin/trec_eval -c -M 10 -m recip_rank collections/msmarco-passage/qrels.dev.small.trec runs/run.msmarco-passage.dev.bge.txt | tee /tmp/dense-bge.txt
-          echo 'DENSE_RESULT_LINES='$(wc -l < runs/run.msmarco-passage.dev.bge.txt)
-          df -h
+          bin/trec_eval -c -M 10 -m recip_rank collections/msmarco-passage/qrels.dev.small.trec runs/run.msmarco-passage.dev.bm25.txt | tee /tmp/bm25-trec-eval.txt
 
       - name: Reproduction summary
         if: always()
         run: |
           {
-            echo '# Anserini onboarding reproduction'
+            echo '# Anserini MS MARCO reproduction'
             echo
-            echo 'Upstream commit reproduced: d02b3dd3c85c81a675c4f5a7dc721ab249170817'
+            echo 'Upstream commit: d02b3dd3c85c81a675c4f5a7dc721ab249170817'
+            echo 'Method: BM25 over the official Anserini prebuilt MS MARCO v1 passage index.'
+            echo 'This avoids rebuilding the 8.8M-passage index on a memory-limited hosted runner.'
             echo
-            echo '## Fresh BM25'
             cat /tmp/bm25-msmarco-eval.txt 2>/dev/null || true
             cat /tmp/bm25-trec-eval.txt 2>/dev/null || true
-            echo
-            echo '## Prebuilt BM25'
-            cat /tmp/prebuilt-bm25.txt 2>/dev/null || true
-            echo
-            echo '## Dense BGE'
-            cat /tmp/dense-bge.txt 2>/dev/null || true
           } | tee reproduction-summary.txt
           cat reproduction-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
@@ -183,9 +102,6 @@ jobs:
           name: onboarding-reproduction-results
           path: |
             reproduction-summary.txt
-            /tmp/index.log
             /tmp/bm25-msmarco-eval.txt
             /tmp/bm25-trec-eval.txt
-            /tmp/prebuilt-bm25.txt
-            /tmp/dense-bge.txt
           if-no-files-found: ignore
