@@ -3,6 +3,8 @@ name: onboarding-reproduction
 on:
   push:
     branches: [onboarding-reproduction]
+  pull_request:
+    branches: [master]
 
 jobs:
   reproduce:
