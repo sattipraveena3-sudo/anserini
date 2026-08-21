@@ -7,15 +7,17 @@ on:
     branches: [master]
 
 jobs:
-  reproduce:
+  bm25-shard:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -25,83 +27,117 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           sudo docker image prune --all --force || true
-          df -h
 
       - name: Build Anserini
         run: mvn -q -DskipTests package
 
-      - name: Download official MS MARCO queries and qrels
+      - name: Prepare MS MARCO query shard
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           mkdir -p collections/msmarco-passage runs
           wget -q https://msmarco.z22.web.core.windows.net/msmarcoranking/collectionandqueries.tar.gz -P collections/msmarco-passage
           echo '31644046b18952c1386cd4564ba2ae69  collections/msmarco-passage/collectionandqueries.tar.gz' | md5sum -c -
           tar xzf collections/msmarco-passage/collectionandqueries.tar.gz -C collections/msmarco-passage qrels.dev.small.tsv queries.dev.tsv
           python - <<'PY'
+          import os
+          shard=int(os.environ['SHARD'])
           qids=set()
           with open('collections/msmarco-passage/qrels.dev.small.tsv') as f:
-              for line in f: qids.add(line.split('\t',1)[0])
-          with open('collections/msmarco-passage/queries.dev.tsv') as src, open('collections/msmarco-passage/queries.dev.small.tsv','w') as out:
-              for line in src:
-                  if line.split('\t',1)[0] in qids: out.write(line)
+              for line in f:
+                  qids.add(line.split('\t',1)[0])
+          selected=[]
+          with open('collections/msmarco-passage/queries.dev.tsv') as f:
+              for line in f:
+                  if line.split('\t',1)[0] in qids:
+                      selected.append(line)
+          with open(f'collections/msmarco-passage/queries.dev.small.shard{shard}.tsv','w') as out:
+              for i,line in enumerate(selected):
+                  if i % 4 == shard:
+                      out.write(line)
+          print('TOTAL_FILTERED_QUERIES', len(selected))
+          print('SHARD_QUERIES', sum(1 for i in range(len(selected)) if i % 4 == shard))
+          PY
+          rm collections/msmarco-passage/collectionandqueries.tar.gz
+
+      - name: Run BM25 shard on official prebuilt index
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          bin/run.sh io.anserini.search.SearchCollection \
+            -index msmarco-v1-passage \
+            -topics collections/msmarco-passage/queries.dev.small.shard${SHARD}.tsv \
+            -topicReader TsvInt \
+            -output runs/run.msmarco-passage.dev.bm25.shard${SHARD}.txt \
+            -parallelism 4 \
+            -bm25 -bm25.k1 0.82 -bm25.b 0.68 -hits 1000
+          echo RUN_LINES=$(wc -l < runs/run.msmarco-passage.dev.bm25.shard${SHARD}.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bm25-shard-${{ matrix.shard }}
+          path: runs/run.msmarco-passage.dev.bm25.shard${{ matrix.shard }}.txt
+          if-no-files-found: error
+
+  evaluate:
+    needs: bm25-shard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build Anserini
+        run: mvn -q -DskipTests package
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bm25-shard-*
+          path: shard-artifacts
+          merge-multiple: true
+
+      - name: Prepare qrels and merge shard runs
+        run: |
+          mkdir -p collections/msmarco-passage runs
+          wget -q https://msmarco.z22.web.core.windows.net/msmarcoranking/collectionandqueries.tar.gz -P collections/msmarco-passage
+          echo '31644046b18952c1386cd4564ba2ae69  collections/msmarco-passage/collectionandqueries.tar.gz' | md5sum -c -
+          tar xzf collections/msmarco-passage/collectionandqueries.tar.gz -C collections/msmarco-passage qrels.dev.small.tsv
+          cat shard-artifacts/run.msmarco-passage.dev.bm25.shard*.txt > runs/run.msmarco-passage.dev.bm25.txt
+          python - <<'PY'
           with open('collections/msmarco-passage/qrels.dev.small.tsv') as src, open('collections/msmarco-passage/qrels.dev.small.trec','w') as out:
               for line in src:
                   qid,zero,docid,rel=line.rstrip().split('\t')
                   out.write(f'{qid} {zero} {docid} {rel}\n')
           PY
-          rm collections/msmarco-passage/collectionandqueries.tar.gz
-          echo QUERY_COUNT=$(wc -l < collections/msmarco-passage/queries.dev.small.tsv)
-          echo QRELS_COUNT=$(wc -l < collections/msmarco-passage/qrels.dev.small.tsv)
+          echo MERGED_LINES=$(wc -l < runs/run.msmarco-passage.dev.bm25.txt)
+          echo MERGED_QUERIES=$(cut -d' ' -f1 runs/run.msmarco-passage.dev.bm25.txt | sort -u | wc -l)
 
-      - name: Run official prebuilt BM25 reproduction
+      - name: Evaluate merged BM25 run
         run: |
-          bin/run.sh io.anserini.search.SearchCollection \
-            -index msmarco-v1-passage \
-            -topics collections/msmarco-passage/queries.dev.small.tsv \
-            -topicReader TsvInt \
-            -output runs/run.msmarco-passage.dev.bm25.txt \
-            -parallelism 4 \
-            -bm25 -bm25.k1 0.82 -bm25.b 0.68 -hits 1000
-          python - <<'PY' | tee /tmp/bm25-msmarco-eval.txt
-          from collections import defaultdict
-          qrels=defaultdict(set)
-          with open('collections/msmarco-passage/qrels.dev.small.tsv') as f:
-              for line in f:
-                  qid,_,docid,rel=line.rstrip().split('\t')
-                  if int(rel)>0: qrels[qid].add(docid)
-          first={}
-          with open('runs/run.msmarco-passage.dev.bm25.txt') as f:
-              for line in f:
-                  p=line.rstrip().split()
-                  qid,docid,rank=(p[0],p[2],p[3]) if len(p)>=6 else (p[0],p[1],p[2])
-                  r=int(rank)
-                  if qid not in first and r<=10 and docid in qrels[qid]: first[qid]=r
-          score=sum((1/first[q] if q in first else 0) for q in qrels)/len(qrels)
-          print('MRR@10:', score)
-          print('Queries:', len(qrels))
-          PY
-          bin/trec_eval -c -M 10 -m recip_rank collections/msmarco-passage/qrels.dev.small.trec runs/run.msmarco-passage.dev.bm25.txt | tee /tmp/bm25-trec-eval.txt
-
-      - name: Reproduction summary
-        if: always()
-        run: |
+          bin/trec_eval -c -M 10 -m recip_rank collections/msmarco-passage/qrels.dev.small.trec runs/run.msmarco-passage.dev.bm25.txt | tee /tmp/bm25-mrr.txt
+          bin/trec_eval -c -m map -m recall.1000 collections/msmarco-passage/qrels.dev.small.trec runs/run.msmarco-passage.dev.bm25.txt | tee /tmp/bm25-map-recall.txt
           {
-            echo '# Anserini MS MARCO reproduction'
+            echo '# Anserini MS MARCO BM25 reproduction'
             echo
             echo 'Upstream commit: d02b3dd3c85c81a675c4f5a7dc721ab249170817'
-            echo 'Method: BM25 over the official Anserini prebuilt MS MARCO v1 passage index.'
-            echo 'This avoids rebuilding the 8.8M-passage index on a memory-limited hosted runner.'
+            echo 'Index: official Anserini prebuilt msmarco-v1-passage'
+            echo 'Parameters: BM25 k1=0.82, b=0.68, hits=1000'
+            echo 'Queries: 6980 (executed in four independent shards)'
             echo
-            cat /tmp/bm25-msmarco-eval.txt 2>/dev/null || true
-            cat /tmp/bm25-trec-eval.txt 2>/dev/null || true
+            cat /tmp/bm25-mrr.txt
+            cat /tmp/bm25-map-recall.txt
           } | tee reproduction-summary.txt
           cat reproduction-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: onboarding-reproduction-results
           path: |
             reproduction-summary.txt
-            /tmp/bm25-msmarco-eval.txt
-            /tmp/bm25-trec-eval.txt
-          if-no-files-found: ignore
+            /tmp/bm25-mrr.txt
+            /tmp/bm25-map-recall.txt
+          if-no-files-found: error
